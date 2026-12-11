@@ -59,6 +59,54 @@ async function findUserByChat(chatId) {
   return s.empty ? null : { uid: s.docs[0].id, ref: s.docs[0].ref, ...s.docs[0].data() };
 }
 // Tìm tài khoản web theo ID Telegram hoặc username
+// ----- Tài khoản Telegram: không cần liên kết web -----
+// Khách chưa liên kết được định danh bằng tài khoản tg_<telegramId> (số dư riêng, đơn riêng).
+async function botUser(from) {
+  const linked = await findUserByChat(from.id);
+  if (linked) return linked;
+  const uid = `tg_${from.id}`;
+  const ref = db.collection('users').doc(uid);
+  await db.runTransaction(async tx => {
+    const s = await tx.get(ref);
+    if (!s.exists) {
+      tx.set(ref, { uid, balance: 0, telegramChatId: String(from.id), username: from.username || '', telegramOnly: true, createdAt: FV.serverTimestamp() });
+    } else if (!(s.data() || {}).telegramChatId) {
+      tx.update(ref, { telegramChatId: String(from.id) });
+    }
+  });
+  return { uid, ref, ...((await ref.get()).data() || {}) };
+}
+
+// Khi khách liên kết web: chuyển số dư và đơn/nạp từ tài khoản tg_ sang tài khoản web
+async function mergeTgWallet(webUid, chatId) {
+  const tgUid = `tg_${chatId}`;
+  const tgRef = db.collection('users').doc(tgUid);
+  const tg = await tgRef.get();
+  if (!tg.exists) return;
+  const webRef = db.collection('users').doc(webUid);
+  await db.runTransaction(async tx => {
+    const t = await tx.get(tgRef);
+    const w = await tx.get(webRef);
+    const add = Number((t.data() || {}).balance || 0);
+    if (add > 0) {
+      tx.update(webRef, { balance: Number((w.data() || {}).balance || 0) + add, updatedAt: FV.serverTimestamp() });
+      tx.set(db.collection('balance_logs').doc(), { uid: webUid, amount: add, type: 'credit', reason: 'Chuyển số dư từ tài khoản Telegram',
+        oldBalance: Number((w.data() || {}).balance || 0), newBalance: Number((w.data() || {}).balance || 0) + add,
+        adminAction: 'tg_merge', createdAt: FV.serverTimestamp() });
+    }
+    tx.update(tgRef, { balance: 0, telegramChatId: DEL, mergedInto: webUid, mergedAt: FV.serverTimestamp() });
+  });
+  for (const col of ['orders', 'deposits']) {
+    const snap = await db.collection(col).where('uid', '==', tgUid).get();
+    let batch = db.batch(), n = 0;
+    for (const d of snap.docs) {
+      batch.update(d.ref, { uid: webUid });
+      if (++n % 400 === 0) { await batch.commit(); batch = db.batch(); }
+    }
+    await batch.commit();
+  }
+}
+
 async function findUserByTarget(t) {
   if (t.id) return findUserByChat(t.id);
   const s = await db.collection('users').where('username', '==', t.username).limit(1).get();
@@ -183,14 +231,14 @@ bot.command('huy', ctx => { ctx.session = {}; return ctx.reply('Đã hủy thao 
 
 // ============================== SỐ DƯ, ĐƠN HÀNG, LIÊN KẾT ==============================
 async function showBalance(ctx) {
-  const u = await findUserByChat(ctx.chat.id);
+  const u = await botUser(ctx.from);
   if (!u) return ctx.reply('Bạn chưa liên kết tài khoản. Bấm <b>🔗 Liên kết</b>.', { parse_mode: 'HTML', ...USER_MENU });
   return ctx.reply(`💰 Số dư hiện tại: <b>${vnd(u.balance)}</b>\nLúc: ${nowVn()}`, { parse_mode: 'HTML', ...USER_MENU });
 }
 bot.command('sodu', showBalance);
 
 async function showOrders(ctx) {
-  const u = await findUserByChat(ctx.chat.id);
+  const u = await botUser(ctx.from);
   if (!u) return ctx.reply('Bạn chưa liên kết tài khoản.', USER_MENU);
   const s = await db.collection('orders').where('uid', '==', u.uid).limit(100).get();
   const rows = s.docs.map(d => ({ id: d.id, ...d.data() }))
@@ -218,6 +266,7 @@ async function handleLinkKey(ctx, text) {
   const s = await db.collection('users').where('tgKeyHash', '==', sha256(key)).limit(1).get();
   if (s.empty) return ctx.reply('Mã không đúng hoặc đã đổi. Lấy mã mới trên trang Tài khoản.');
   const uid = s.docs[0].id, chatId = String(ctx.chat.id);
+  await mergeTgWallet(uid, chatId);
   const dup = await db.collection('users').where('telegramChatId', '==', chatId).get();
   for (const d of dup.docs) if (d.id !== uid) await d.ref.set({ telegramChatId: DEL, telegramLinkedAt: DEL }, { merge: true });
   await db.collection('users').doc(uid).set({ telegramChatId: chatId, telegramLinkedAt: FV.serverTimestamp(), username: ctx.from.username || null, usernameLower: (ctx.from.username || '').toLowerCase() || null }, { merge: true });
@@ -227,13 +276,13 @@ async function handleLinkKey(ctx, text) {
 
 // ============================== NẠP CHUYỂN KHOẢN ==============================
 function startDeposit(ctx) { ctx.session = { step: 'dep_amount' }; return ctx.reply(`Nhập <b>số tiền</b> muốn nạp (tối thiểu ${vnd(MIN_DEPOSIT)}), ví dụ <code>50000</code>.\nGõ /huy để thoát.`, { parse_mode: 'HTML' }); }
-bot.command('naptien', async ctx => (await findUserByChat(ctx.chat.id)) ? startDeposit(ctx) : ctx.reply('Bạn cần liên kết tài khoản trước.', USER_MENU));
+bot.command('naptien', async ctx => (await botUser(ctx.from)) ? startDeposit(ctx) : ctx.reply('Bạn có thể nạp ngay, không cần liên kết.', USER_MENU));
 
 async function handleDepositAmount(ctx, text) {
   const raw = text.replace(/[.,\s]/g, '');
   if (!/^\d+$/.test(raw) || Number(raw) < MIN_DEPOSIT) return ctx.reply(`Số tiền không hợp lệ. Nhập số nguyên từ ${vnd(MIN_DEPOSIT)} trở lên.`);
   const amount = Number(raw), chatId = ctx.chat.id;
-  const u = await findUserByChat(chatId);
+  const u = await botUser(ctx.from);
   if (!u) { ctx.session = {}; return ctx.reply('Tài khoản chưa liên kết.'); }
   const content = depositContent(amount, chatId);
   const ref = db.collection('deposits').doc();
@@ -317,12 +366,12 @@ async function showServiceList(ctx, platform, category, server, page) {
   return ctx.editMessageText(title, { parse_mode: 'HTML', ...Markup.inlineKeyboard(rows) });
 }
 
-bot.command('dathang', async ctx => (await findUserByChat(ctx.chat.id)) ? showPlatforms(ctx) : ctx.reply('Bạn cần liên kết tài khoản trước khi đặt hàng.', USER_MENU));
+bot.command('dathang', async ctx => (await botUser(ctx.from)) ? showPlatforms(ctx) : ctx.reply('Đã sẵn sàng đặt hàng.', USER_MENU));
 
 bot.action(/^o:/, async ctx => {
   await ctx.answerCbQuery().catch(() => {});
-  const u = await findUserByChat(ctx.chat.id);
-  if (!u) return ctx.reply('Bạn cần liên kết tài khoản trước.', USER_MENU);
+  const u = await botUser(ctx.from);
+  if (!u) return ctx.reply('Bạn có thể nạp ngay, không cần liên kết.', USER_MENU);
   const parts = ctx.callbackQuery.data.split(':');   // o:<kind>:<arg>
   const kind = parts[1], arg = parts[2];
   const nav = ctx.session?.nav || {};
@@ -399,8 +448,8 @@ async function confirmOrder(ctx, yes) {
 // ============================== REDEEM CODE ==============================
 bot.command('redeem', async ctx => redeemCode(ctx, ctx.message.text.split(/\s+/)[1]));
 async function redeemCode(ctx, rawCode) {
-  const u = await findUserByChat(ctx.chat.id);
-  if (!u) return ctx.reply('Bạn cần liên kết tài khoản trước.', USER_MENU);
+  const u = await botUser(ctx.from);
+  if (!u) return ctx.reply('Bạn có thể nạp ngay, không cần liên kết.', USER_MENU);
   const code = String(rawCode || '').trim().toUpperCase();
   if (!code) { ctx.session = { step: 'redeem' }; return ctx.reply('Nhập <b>mã code</b> cần nhập:', { parse_mode: 'HTML' }); }
   const codeRef = db.collection('codes').doc(code);
