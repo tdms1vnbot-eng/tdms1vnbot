@@ -254,10 +254,20 @@ async function handleDepositAmount(ctx, text) {
 }
 
 // ============================== ĐẶT HÀNG THEO MENU ==============================
-// Danh mục lấy từ collection services: platform, category, server (tùy chọn), name, pricePer1000, min, max, active
+// Danh mục dịch vụ lấy từ backend /api/services (cùng nguồn với web)
+let svcCache = { at: 0, list: [] };
+// Danh sách dịch vụ lấy từ backend (cùng nguồn với web): /api/services
 async function loadServices() {
-  const s = await db.collection('services').limit(1000).get();
-  return s.docs.map(d => ({ id: d.id, ...d.data() })).filter(x => x.active !== false);
+  if (Date.now() - svcCache.at < 120000 && svcCache.list.length) return svcCache.list;
+  if (!SHOP_API_URL) return [];
+  try {
+    const r = await fetch(`${SHOP_API_URL}/api/services`, { headers: { Accept: 'application/json' } });
+    const data = await r.json();
+    svcCache = { at: Date.now(), list: (data.services || []).filter(x => x.service != null) };
+  } catch (e) {
+    console.warn('Không tải được dịch vụ:', e.message);
+  }
+  return svcCache.list;
 }
 const uniq = arr => [...new Set(arr.filter(Boolean))].sort((a, b) => a.localeCompare(b, 'vi'));
 const PAGE = 8;
@@ -296,7 +306,7 @@ async function showServiceList(ctx, platform, category, server, page) {
   const svcs = (await loadServices()).filter(s => s.platform === platform && (s.category || '') === (category || '') && (server == null || s.server === server));
   ctx.session.nav = { ...ctx.session.nav, server, page, list: svcs.map(s => s.id) };
   const slice = svcs.slice(page * PAGE, page * PAGE + PAGE);
-  const rows = slice.map(s => [Markup.button.callback(`${s.name} · ${vnd(s.pricePer1000)}/1k`, `o:v:${s.id}`)]);
+  const rows = slice.map(s => [Markup.button.callback(`${s.name} · ${vnd(Number(s.rate) * 1000)}/1.000`, `o:v:${s.service}`)]);
   const nav = [];
   if (page > 0) nav.push(Markup.button.callback('« Trước', `o:pg:${page - 1}`));
   if ((page + 1) * PAGE < svcs.length) nav.push(Markup.button.callback('Sau »', `o:pg:${page + 1}`));
@@ -331,17 +341,20 @@ bot.action(/^o:/, async ctx => {
 });
 
 async function pickService(ctx, serviceId) {
-  const s = await db.collection('services').doc(serviceId).get();
-  if (!s.exists || s.data().active === false) return ctx.reply('Dịch vụ này đang tạm ngừng.', USER_MENU);
-  const d = s.data();
-  ctx.session = { step: 'ord_link', order: { serviceId, serviceName: d.name || serviceId, pricePer1000: Number(d.pricePer1000 || 0), min: Number(d.min || 1), max: Number(d.max || 1000000) } };
-  return ctx.reply(`Dịch vụ: <b>${esc(ctx.session.order.serviceName)}</b>\nGiá: ${vnd(ctx.session.order.pricePer1000)}/1.000\nSố lượng: ${ctx.session.order.min} - ${ctx.session.order.max}\nNhập <b>link</b> cần chạy:`, { parse_mode: 'HTML' });
+  const d = (await loadServices()).find(x => String(x.service) === String(serviceId));
+  if (!d) return ctx.reply('Dịch vụ này không còn khả dụng.', USER_MENU);
+  ctx.session = { step: 'ord_link', order: {
+    serviceId: Number(d.service), serviceName: d.name || String(d.service),
+    rate: Number(d.rate || 0), min: Number(d.min || 1), max: Number(d.max || 1000000),
+  } };
+  const o = ctx.session.order;
+  return ctx.reply(`Dịch vụ: <b>${esc(o.serviceName)}</b>\nĐơn giá: ${vnd(o.rate)}/đơn vị\nSố lượng: ${o.min} - ${o.max}\nNhập <b>link</b> cần chạy:`, { parse_mode: 'HTML' });
 }
 
 async function handleQuickService(ctx, text) {
   const id = text.trim();
-  const s = await db.collection('services').doc(id).get();
-  if (!s.exists) return ctx.reply('Không tìm thấy mã dịch vụ. Nhập lại hoặc gõ /huy.');
+  const found = (await loadServices()).find(x => String(x.service) === id);
+  if (!found) return ctx.reply('Không tìm thấy mã dịch vụ. Nhập lại hoặc gõ /huy.');
   return pickService(ctx, id);
 }
 
@@ -357,13 +370,13 @@ async function handleOrderQty(ctx, text) {
   const o = ctx.session.order, raw = text.trim();
   if (!/^\d+$/.test(raw) || Number(raw) < o.min || Number(raw) > o.max) return ctx.reply(`Số lượng không hợp lệ. Nhập số từ ${o.min} đến ${o.max}.`);
   o.quantity = Number(raw);
-  o.totalPrice = Math.round(o.pricePer1000 * o.quantity / 1000);
+  o.totalPrice = Math.round(o.rate * o.quantity);
   ctx.session.step = 'ord_confirm';
   return ctx.reply(`<b>Xác nhận đơn</b>\nDịch vụ: ${esc(o.serviceName)}\nLink: ${esc(o.link)}\nSố lượng: ${o.quantity}\nThành tiền: <b>${vnd(o.totalPrice)}</b>`,
     { parse_mode: 'HTML', ...Markup.inlineKeyboard([[Markup.button.callback('✅ Đặt đơn', 'o:ok:1'), Markup.button.callback('❌ Hủy', 'o:no:1')]]) });
 }
 
-// Gửi yêu cầu tạo đơn sang backend Railway (route /api/bot/orders)
+// Gửi yêu cầu đặt đơn sang backend (/api/bot/orders): backend gửi nhà cung cấp và xử lý hoàn tiền
 async function confirmOrder(ctx, yes) {
   const o = ctx.session?.order;
   if (!yes || !o) { ctx.session = {}; return ctx.editMessageText('Đã hủy đơn.'); }
@@ -377,8 +390,7 @@ async function confirmOrder(ctx, yes) {
     });
     const data = await r.json().catch(() => ({}));
     if (!r.ok) return ctx.editMessageText(`❌ ${esc(data.error || 'Không tạo được đơn')}`, { parse_mode: 'HTML' });
-    await ctx.editMessageText(`✅ Đã đặt đơn <code>${esc(data.orderId)}</code>\nTrừ ${vnd(data.totalPrice)}, số dư còn ${vnd(data.balance)}\nLúc: ${nowVn()}`, { parse_mode: 'HTML' });
-    await notifyAdmins(bot.telegram, `🛒 <b>Đơn mới từ bot</b>\nMã: <code>${esc(data.orderId)}</code>\nDịch vụ: ${esc(o.serviceName)} (<code>${esc(o.serviceId)}</code>)\nLink: ${esc(o.link)}\nSố lượng: ${o.quantity}\nThành tiền: ${vnd(data.totalPrice)}`);
+    await ctx.editMessageText(`✅ Đã đặt đơn <code>${esc(data.orderId)}</code>\nThành tiền: ${vnd(data.totalPrice)}\nLúc: ${nowVn()}`, { parse_mode: 'HTML' });
   } catch (e) {
     await ctx.editMessageText('❌ Không kết nối được hệ thống đặt đơn, thử lại sau.');
   }
